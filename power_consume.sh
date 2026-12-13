@@ -928,6 +928,106 @@ def compute_snapshot_rows(stats, elapsed_s, sample_idx):
     real_pct = (real_energy_j / total_energy_j * 100.0) if total_energy_j > 0 else 0.0
     return rows, total_avg_w, total_peak_w, total_energy_j, real_pct
 
+def compute_wrapped_line_count(text, max_width_px, measure_fn):
+    """Calcula quantas linhas um texto ocupa ao aplicar word wrap em max_width_px."""
+    if not text:
+        return 1
+    max_w = max(24, int(max_width_px))
+    total_lines = 0
+    for paragraph in str(text).splitlines() or [""]:
+        words = paragraph.split(" ")
+        if not words:
+            total_lines += 1
+            continue
+        cur_line = ""
+        para_lines = 1
+        for word in words:
+            candidate = word if not cur_line else f"{cur_line} {word}"
+            if measure_fn(candidate) <= max_w:
+                cur_line = candidate
+            else:
+                if cur_line:
+                    para_lines += 1
+                word_w = measure_fn(word)
+                if word_w > max_w:
+                    extra_lines = max(0, math.ceil(word_w / max_w) - 1)
+                    para_lines += extra_lines
+                cur_line = word
+        total_lines += para_lines
+    return max(1, total_lines)
+
+def compute_row_height_px(row_values, col_ids, col_widths, measure_fn, line_height_px, cell_pad_x=16, cell_pad_y=12):
+    """Calcula a altura dinâmica da linha com base na célula com maior número de linhas após word wrap."""
+    max_lines = 1
+    for idx, cid in enumerate(col_ids):
+        val = row_values[idx] if idx < len(row_values) else ""
+        avail_cell_w = max(24, col_widths[cid] - cell_pad_x)
+        lines = compute_wrapped_line_count(val, avail_cell_w, measure_fn)
+        if lines > max_lines:
+            max_lines = lines
+    return max_lines * max(12, int(line_height_px)) + cell_pad_y
+
+def compute_auto_column_widths(col_ids, headers, rows_values, measure_fn, available_width, padding=22):
+    """Calcula larguras de colunas baseadas no cabeçalho e conteúdo, preenchendo 100% da largura disponível sem truncar."""
+    natural_widths = {}
+    word_min_widths = {}
+    for idx, cid in enumerate(col_ids):
+        h_str = str(headers[cid])
+        h_w = measure_fn(h_str, True)
+        c_w = 0
+        max_word_w = max((measure_fn(w, True) for w in h_str.split()), default=24)
+        for row in rows_values:
+            if idx < len(row):
+                cell_str = str(row[idx])
+                w = measure_fn(cell_str, False)
+                if w > c_w:
+                    c_w = w
+                if cid != col_ids[0]:
+                    for tok in cell_str.split():
+                        tw = measure_fn(tok, False)
+                        if tw > max_word_w:
+                            max_word_w = tw
+        natural_widths[cid] = max(h_w, c_w) + padding
+        word_min_widths[cid] = max(48, max_word_w + padding)
+
+    total_natural = sum(natural_widths.values())
+    if total_natural <= 0:
+        return natural_widths
+
+    if available_width >= total_natural:
+        extra = available_width - total_natural
+        weights = {cid: (2.0 if cid == col_ids[0] else 1.0) for cid in col_ids}
+        total_weight = sum(weights.values())
+        final_widths = {}
+        allocated = 0
+        for i, cid in enumerate(col_ids):
+            if i == len(col_ids) - 1:
+                final_widths[cid] = natural_widths[cid] + (extra - allocated)
+            else:
+                share = int(extra * (weights[cid] / total_weight))
+                final_widths[cid] = natural_widths[cid] + share
+                allocated += share
+        return final_widths
+
+    # Janela estreita: reduz proporcionalmente até o mínimo por palavra para permitir word wrap sem truncar
+    total_word_min = sum(word_min_widths.values())
+    if available_width <= total_word_min:
+        return word_min_widths
+
+    reducible = total_natural - total_word_min
+    target_reduction = total_natural - available_width
+    final_widths = {}
+    reduced_so_far = 0
+    for i, cid in enumerate(col_ids):
+        cap = natural_widths[cid] - word_min_widths[cid]
+        if i == len(col_ids) - 1:
+            dec = min(cap, target_reduction - reduced_so_far)
+        else:
+            dec = min(cap, int(target_reduction * (cap / reducible))) if reducible > 0 else 0
+        final_widths[cid] = natural_widths[cid] - dec
+        reduced_so_far += dec
+    return final_widths
+
 def run_rich_tui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_thread, show_rtg, quiet):
     """Fallback TUI rico usando 'rich' para ambientes headless/SSH ou sem TkAgg."""
     from rich.console import Console
@@ -943,18 +1043,24 @@ def run_rich_tui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, wor
     final_info = None
 
     def make_layout(snap, fin):
+        term_w = max(60, console.size.width)
+        term_h = max(24, console.size.height)
+        row_count = len(snap["rows"]) + 2 if snap else 4
+        table_panel_h = max(8, row_count + 5)
+        chart_panel_h = max(11, min(17, term_h - table_panel_h - 11)) if show_rtg else 0
+
         layout = Layout()
         if show_rtg:
             layout.split_column(
                 Layout(name="header", size=5),
-                Layout(name="body", ratio=1),
-                Layout(name="chart", size=17),
+                Layout(name="body", ratio=1, minimum_size=table_panel_h),
+                Layout(name="chart", size=chart_panel_h),
                 Layout(name="logs", size=6),
             )
         else:
             layout.split_column(
                 Layout(name="header", size=5),
-                Layout(name="body", ratio=1),
+                Layout(name="body", ratio=1, minimum_size=table_panel_h),
                 Layout(name="logs", size=6),
             )
 
@@ -968,13 +1074,13 @@ def run_rich_tui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, wor
         layout["header"].update(Panel(hdr_txt, title="PowerConsume Dashboard (Rich TUI)", border_style="cyan"))
 
         tbl = Table(expand=True, show_header=True, header_style="bold magenta")
-        tbl.add_column("Componente", style="white")
-        tbl.add_column("Atual (W)", justify="right")
-        tbl.add_column("Média (W)", justify="right")
-        tbl.add_column("Pico (W)", justify="right")
-        tbl.add_column("Energia Wh", justify="right")
-        tbl.add_column("% Total", justify="right")
-        tbl.add_column("Medição", justify="center")
+        tbl.add_column("Componente", style="white", no_wrap=False, overflow="fold")
+        tbl.add_column("Atual (W)", justify="right", no_wrap=False, overflow="fold")
+        tbl.add_column("Média (W)", justify="right", no_wrap=False, overflow="fold")
+        tbl.add_column("Pico (W)", justify="right", no_wrap=False, overflow="fold")
+        tbl.add_column("Energia (Wh)", justify="right", no_wrap=False, overflow="fold")
+        tbl.add_column("% Total", justify="right", no_wrap=False, overflow="fold")
+        tbl.add_column("Medição", justify="center", no_wrap=False, overflow="fold")
 
         if snap:
             for r in snap["rows"]:
@@ -1011,7 +1117,9 @@ def run_rich_tui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, wor
 
         if show_rtg:
             if snap and snap["series"]:
-                chart_txt = render_line_chart(snap["series"], width=68, height=11)
+                chart_w = max(30, term_w - 16)
+                chart_h = max(6, chart_panel_h - 6)
+                chart_txt = render_line_chart(snap["series"], width=chart_w, height=chart_h)
             else:
                 chart_txt = "Aguardando amostras para gráfico em tempo real..."
             layout["chart"].update(Panel(Text(chart_txt, style="green"), title="Gráfico em Tempo Real (-rtg)", border_style="green"))
@@ -1042,13 +1150,18 @@ def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_t
     import matplotlib
     matplotlib.use("TkAgg")
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import font as tkfont, ttk
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
     from matplotlib.figure import Figure
 
     root = tk.Tk()
     root.title(f"PowerConsume Dashboard - {hw['hostname']}")
-    root.geometry("1220x780")
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+    init_w = max(780, min(1280, int(screen_w * 0.88)))
+    init_h = max(600, min(900, int(screen_h * 0.88)))
+    root.geometry(f"{init_w}x{init_h}")
+    root.minsize(720, 560)
     root.configure(bg="#111827")
 
     def on_close():
@@ -1058,10 +1171,13 @@ def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_t
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 
+    body_font = tkfont.Font(family="Sans", size=10)
+    head_font = tkfont.Font(family="Sans", size=10, weight="bold")
+    total_font = tkfont.Font(family="Sans", size=10, weight="bold")
+    line_height_px = max(body_font.metrics("linespace"), total_font.metrics("linespace"))
+
     style = ttk.Style()
     style.theme_use("clam")
-    style.configure("Treeview", background="#1f2937", foreground="#f3f4f6", fieldbackground="#1f2937", rowheight=24)
-    style.configure("Treeview.Heading", background="#374151", foreground="#f9fafb", font=("Sans", 9, "bold"))
     style.configure("TProgressbar", troughcolor="#1f2937", background="#10b981")
 
     # Header
@@ -1094,14 +1210,169 @@ def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_t
     )
     kpi_lbl.pack(fill="x")
 
-    # Main content: Chart (left) + Table (right)
+    # Main content: Vertical layout -> Table (top, 100% width) + Chart (bottom, 100% width)
     main_frame = tk.Frame(root, bg="#111827")
     main_frame.pack(fill="both", expand=True, padx=10, pady=5)
+    main_frame.columnconfigure(0, weight=1)
+    main_frame.rowconfigure(0, weight=5, minsize=220)
+    main_frame.rowconfigure(1, weight=5, minsize=200)
 
+    # Top: Spreadsheet-style Table (100% width, word wrap, dynamic per-row height)
+    table_frame = tk.Frame(main_frame, bg="#1f2937", bd=1, relief="solid")
+    table_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
+    table_frame.columnconfigure(0, weight=1)
+    table_frame.rowconfigure(1, weight=1)
+
+    cols = ("comp", "cur", "avg", "peak", "wh", "pct", "src")
+    headers_map = {
+        "comp": "Componente",
+        "cur": "Atual (W)",
+        "avg": "Média (W)",
+        "peak": "Pico (W)",
+        "wh": "Energia (Wh)",
+        "pct": "% Total",
+        "src": "Medição",
+    }
+
+    header_frame = tk.Frame(table_frame, bg="#374151")
+    header_frame.grid(row=0, column=0, sticky="ew", padx=(6, 0), pady=(6, 0))
+
+    table_canvas = tk.Canvas(table_frame, bg="#1f2937", highlightthickness=0)
+    v_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=table_canvas.yview)
+    h_scroll = ttk.Scrollbar(table_frame, orient="horizontal", command=table_canvas.xview)
+    table_canvas.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
+
+    table_canvas.grid(row=1, column=0, sticky="nsew", padx=(6, 0))
+    v_scroll.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=(0, 0))
+    h_scroll.grid(row=2, column=0, sticky="ew", padx=(6, 0), pady=(0, 6))
+
+    body_inner = tk.Frame(table_canvas, bg="#1f2937")
+    body_win_id = table_canvas.create_window((0, 0), window=body_inner, anchor="nw")
+
+    header_labels = {}
+    for col_idx, cid in enumerate(cols):
+        justify = "left" if cid == "comp" else ("center" if cid == "src" else "right")
+        anchor = "w" if cid == "comp" else ("center" if cid == "src" else "e")
+        lbl = tk.Label(
+            header_frame,
+            text=headers_map[cid],
+            font=head_font,
+            bg="#374151",
+            fg="#f9fafb",
+            padx=8,
+            pady=7,
+            justify=justify,
+            anchor=anchor,
+        )
+        lbl.grid(row=0, column=col_idx, sticky="nsew")
+        header_labels[cid] = lbl
+
+    def on_mousewheel(event):
+        if getattr(event, "num", None) == 4:
+            table_canvas.yview_scroll(-2, "units")
+        elif getattr(event, "num", None) == 5:
+            table_canvas.yview_scroll(2, "units")
+        elif getattr(event, "delta", 0):
+            table_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    table_canvas.bind("<MouseWheel>", on_mousewheel)
+    table_canvas.bind("<Button-4>", on_mousewheel)
+    table_canvas.bind("<Button-5>", on_mousewheel)
+    body_inner.bind("<MouseWheel>", on_mousewheel)
+    body_inner.bind("<Button-4>", on_mousewheel)
+    body_inner.bind("<Button-5>", on_mousewheel)
+
+    current_rows_cache = []
+    row_widgets = []
+    last_table_width = {"w": 0}
+
+    def measure_text(text, is_header):
+        return head_font.measure(text) if is_header else max(body_font.measure(text), total_font.measure(text))
+
+    def measure_cell_text(text):
+        return max(body_font.measure(text), total_font.measure(text))
+
+    def sync_scroll_region():
+        body_inner.update_idletasks()
+        table_canvas.configure(scrollregion=table_canvas.bbox("all"))
+
+    def recalculate_table_layout(avail_w=None):
+        if avail_w is None:
+            avail_w = table_canvas.winfo_width()
+        if avail_w <= 20:
+            return
+        widths = compute_auto_column_widths(cols, headers_map, current_rows_cache, measure_text, avail_w)
+        total_w = sum(widths.values())
+
+        for col_idx, cid in enumerate(cols):
+            col_w = widths[cid]
+            wrap_w = max(24, col_w - 16)
+            header_frame.columnconfigure(col_idx, minsize=col_w, weight=0)
+            body_inner.columnconfigure(col_idx, minsize=col_w, weight=0)
+            header_labels[cid].configure(wraplength=wrap_w)
+
+        for r_idx, row_vals in enumerate(current_rows_cache):
+            row_h = compute_row_height_px(row_vals, cols, widths, measure_cell_text, line_height_px, cell_pad_x=16, cell_pad_y=12)
+            body_inner.rowconfigure(r_idx, minsize=row_h, weight=0)
+            if r_idx < len(row_widgets):
+                for col_idx, cid in enumerate(cols):
+                    row_widgets[r_idx][col_idx].configure(wraplength=max(24, widths[cid] - 16))
+
+        table_canvas.itemconfig(body_win_id, width=max(avail_w, total_w))
+        sync_scroll_region()
+
+    def render_table_rows(rows_data):
+        nonlocal row_widgets
+        needed = len(rows_data)
+        while len(row_widgets) > needed:
+            old_row = row_widgets.pop()
+            for lbl in old_row:
+                lbl.destroy()
+            body_inner.rowconfigure(len(row_widgets), minsize=0)
+
+        while len(row_widgets) < needed:
+            r_idx = len(row_widgets)
+            new_row = []
+            for col_idx, cid in enumerate(cols):
+                justify = "left" if cid == "comp" else ("center" if cid == "src" else "right")
+                anchor = "nw" if cid == "comp" else ("n" if cid == "src" else "ne")
+                lbl = tk.Label(
+                    body_inner,
+                    text="",
+                    padx=8,
+                    pady=6,
+                    justify=justify,
+                    anchor=anchor,
+                )
+                lbl.grid(row=r_idx, column=col_idx, sticky="nsew")
+                lbl.bind("<MouseWheel>", on_mousewheel)
+                lbl.bind("<Button-4>", on_mousewheel)
+                lbl.bind("<Button-5>", on_mousewheel)
+                new_row.append(lbl)
+            row_widgets.append(new_row)
+
+        for r_idx, (row_vals, is_total) in enumerate(rows_data):
+            if is_total:
+                bg_col, fg_col, fnt = "#374151", "#f9fafb", total_font
+            elif r_idx % 2 == 0:
+                bg_col, fg_col, fnt = "#1f2937", "#f3f4f6", body_font
+            else:
+                bg_col, fg_col, fnt = "#172030", "#f3f4f6", body_font
+            for col_idx, val in enumerate(row_vals):
+                row_widgets[r_idx][col_idx].configure(text=val, bg=bg_col, fg=fg_col, font=fnt)
+
+    def on_canvas_configure(event):
+        if abs(event.width - last_table_width["w"]) >= 2:
+            last_table_width["w"] = event.width
+            recalculate_table_layout(event.width)
+
+    table_canvas.bind("<Configure>", on_canvas_configure)
+
+    # Bottom: Chart (100% width)
     chart_frame = tk.Frame(main_frame, bg="#1f2937")
-    chart_frame.pack(side="left", fill="both", expand=True, padx=(0, 6))
+    chart_frame.grid(row=1, column=0, sticky="nsew")
 
-    fig = Figure(figsize=(6.2, 4.3), dpi=100, facecolor="#1f2937")
+    fig = Figure(figsize=(10.0, 3.6), dpi=100, facecolor="#1f2937")
     ax = fig.add_subplot(111)
     ax.set_facecolor("#111827")
     ax.tick_params(colors="#d1d5db", labelsize=8)
@@ -1110,18 +1381,6 @@ def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_t
     ax.grid(True, linestyle="--", alpha=0.25, color="#9ca3af")
     canvas = FigureCanvasTkAgg(fig, master=chart_frame)
     canvas.get_tk_widget().pack(fill="both", expand=True, padx=4, pady=4)
-
-    table_frame = tk.Frame(main_frame, bg="#1f2937", width=500)
-    table_frame.pack(side="right", fill="both", expand=False)
-
-    cols = ("comp", "cur", "avg", "peak", "wh", "pct", "src")
-    tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=14)
-    headers = [("comp", "Componente", 145), ("cur", "Atual W", 65), ("avg", "Média W", 65),
-               ("peak", "Pico W", 65), ("wh", "Wh", 68), ("pct", "%", 52), ("src", "Fonte", 68)]
-    for cid, ctitle, cwidth in headers:
-        tree.heading(cid, text=ctitle)
-        tree.column(cid, width=cwidth, anchor="w" if cid == "comp" else "e")
-    tree.pack(fill="both", expand=True, padx=6, pady=6)
 
     # Logs panel
     log_frame = tk.Frame(root, bg="#1f2937", padx=8, pady=6)
@@ -1174,11 +1433,11 @@ def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_t
                 )
             )
 
-            for item in tree.get_children():
-                tree.delete(item)
+            new_rows_cache = []
+            rows_render_data = []
             for r in s["rows"]:
                 tag = "*" if r["component"] in {"CPU Cores", "CPU Uncore"} else ""
-                tree.insert("", "end", values=(
+                row_vals = (
                     f"{r['component']}{tag}",
                     f"{r['cur_w']:.2f}",
                     f"{r['avg_w']:.2f}",
@@ -1186,8 +1445,10 @@ def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_t
                     f"{r['energy_wh']:.4f}",
                     f"{r['pct_total']:.1f}%",
                     r["source"],
-                ))
-            tree.insert("", "end", values=(
+                )
+                new_rows_cache.append(row_vals)
+                rows_render_data.append((row_vals, False))
+            total_vals = (
                 "TOTAL",
                 f"{s['inst_total']:.2f}",
                 f"{s['total_avg_w']:.2f}",
@@ -1195,7 +1456,12 @@ def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_t
                 f"{s['total_wh']:.4f}",
                 "100.0%",
                 "Total",
-            ))
+            )
+            new_rows_cache.append(total_vals)
+            rows_render_data.append((total_vals, True))
+            current_rows_cache[:] = new_rows_cache
+            render_table_rows(rows_render_data)
+            recalculate_table_layout()
 
             ax.clear()
             ax.set_facecolor("#111827")

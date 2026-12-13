@@ -124,6 +124,57 @@ class TestCHelperAndCalculations(unittest.TestCase):
         self.assertAlmostEqual(real_pct, (200.0 / 220.0) * 100.0, places=2)
         self.assertEqual(len(rows), 4)
 
+    def test_auto_column_widths_fills_available_width_without_truncation(self):
+        cols = ("comp", "cur", "avg", "peak", "wh", "pct", "src")
+        headers = {
+            "comp": "Componente",
+            "cur": "Atual (W)",
+            "avg": "Média (W)",
+            "peak": "Pico (W)",
+            "wh": "Energia (Wh)",
+            "pct": "% Total",
+            "src": "Medição",
+        }
+        rows = [
+            ("CPU Package (AMD Ryzen 9 7950X)", "65.20", "55.10", "88.40", "0.1234", "45.0%", "Real"),
+            ("GPU (NVIDIA RTX 4090)", "120.00", "100.00", "150.00", "0.2500", "55.0%", "Real"),
+        ]
+        # Simula medição em pixels (8px por caractere)
+        measure_fn = lambda text, is_hdr: len(text) * (9 if is_hdr else 8)
+        avail_w = 1200
+        widths = self.engine.compute_auto_column_widths(cols, headers, rows, measure_fn, avail_w, padding=20)
+        self.assertEqual(sum(widths.values()), avail_w)
+        for idx, cid in enumerate(cols):
+            needed = max(measure_fn(headers[cid], True), *(measure_fn(r[idx], False) for r in rows)) + 20
+            self.assertGreaterEqual(widths[cid], needed)
+
+    def test_auto_column_widths_recalculates_on_data_update_and_narrow_window(self):
+        cols = ("comp", "cur")
+        headers = {"comp": "Componente", "cur": "Atual (W)"}
+        measure_fn = lambda text, is_hdr: len(text) * 8
+        short_rows = [("CPU", "10.0")]
+        long_rows = [("Placa-mãe / Chipset / VRM Integrado Muito Longo", "10.0")]
+        w_short = self.engine.compute_auto_column_widths(cols, headers, short_rows, measure_fn, 600, padding=16)
+        w_long = self.engine.compute_auto_column_widths(cols, headers, long_rows, measure_fn, 600, padding=16)
+        self.assertGreater(w_long["comp"], w_short["comp"])
+        # Janela estreita reduz coluna para caber na largura disponível e habilitar word wrap sem truncamento
+        w_narrow = self.engine.compute_auto_column_widths(cols, headers, long_rows, measure_fn, 240, padding=16)
+        self.assertEqual(sum(w_narrow.values()), 240)
+        self.assertGreaterEqual(w_narrow["comp"], 48)
+
+    def test_dynamic_row_height_grows_with_wrapped_content(self):
+        cols = ("comp", "cur")
+        col_widths = {"comp": 140, "cur": 100}
+        measure_cell = lambda text: len(text) * 8
+        short_row = ("CPU", "10.00")
+        long_row = ("Placa-mãe / Chipset / Controladora VRM Integrada", "10.00")
+        h_short = self.engine.compute_row_height_px(short_row, cols, col_widths, measure_cell, line_height_px=18, cell_pad_x=16, cell_pad_y=12)
+        h_long = self.engine.compute_row_height_px(long_row, cols, col_widths, measure_cell, line_height_px=18, cell_pad_x=16, cell_pad_y=12)
+        self.assertEqual(h_short, 18 + 12)
+        self.assertGreater(h_long, h_short)
+        lines = self.engine.compute_wrapped_line_count(long_row[0], col_widths["comp"] - 16, measure_cell)
+        self.assertEqual(h_long, lines * 18 + 12)
+
 
 class TestEndToEndReports(unittest.TestCase):
     def setUp(self):
