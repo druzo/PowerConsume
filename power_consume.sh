@@ -9,6 +9,8 @@
 #   -i, --interval <seg>     Intervalo de amostragem em segundos (padrão: 1)
 #   -o, --output-dir <dir>   Diretório de saída dos relatórios (padrão: .)
 #   -g, --graph              Exibe gráfico em linha (Potência W x Tempo) no final
+#   -rtg, --real-time-graph  Exibe gráfico em linha atualizado em tempo real
+#   -ro, --rich-output       Substitui saída console por dashboard gráfico
 #   -q, --quiet              Suprime atualização ao vivo por segundo
 #   -h, --help               Exibe esta ajuda
 #
@@ -20,12 +22,15 @@
 
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 DEFAULT_INTERVAL=1
 OUTPUT_DIR="."
 QUIET=0
 GRAPH=0
+REAL_TIME_GRAPH=0
+RICH_OUTPUT=0
 MINUTES=""
+STARTUP_LOGS=""
 
 # Cores ANSI (desativadas se não for TTY)
 if [[ -t 1 ]]; then
@@ -68,19 +73,33 @@ ${C_BOLD}Opções:${C_RESET}
   -i, --interval <seg>     Intervalo de coleta em segundos (padrão: 1)
   -o, --output-dir <dir>   Diretório para salvar CSV, JSON e TXT (padrão: .)
   -g, --graph              Exibe gráfico em linha (Potência W x Tempo) no final
+  -rtg, --real-time-graph  Exibe gráfico em linha em tempo real durante a coleta
+  -ro, --rich-output       Exibe dashboard gráfico interativo (Matplotlib/Rich)
   -q, --quiet              Oculta o progresso ao vivo segundo a segundo
   -h, --help               Mostra esta mensagem de ajuda
 
 ${C_BOLD}Exemplos:${C_RESET}
   sudo $0 5
   $0 1 -i 1 -g -o ./relatorios
+  $0 2 -rtg -ro
 EOF
 }
 
-log_info()  { printf "${C_CYAN}[INFO]${C_RESET} %s\n" "$*"; }
-log_ok()    { printf "${C_GREEN}[OK]${C_RESET}   %s\n" "$*"; }
-log_warn()  { printf "${C_YELLOW}[AVISO]${C_RESET} %s\n" "$*"; }
-log_err()   { printf "${C_RED}[ERRO]${C_RESET} %s\n" "$*" >&2; }
+append_log() {
+    local level="$1"
+    shift
+    local msg="[$level] $*"
+    if [[ -n "$STARTUP_LOGS" ]]; then
+        STARTUP_LOGS="${STARTUP_LOGS}"$'\n'"${msg}"
+    else
+        STARTUP_LOGS="${msg}"
+    fi
+}
+
+log_info()  { append_log "INFO" "$*"; [[ $RICH_OUTPUT -eq 0 ]] && printf "${C_CYAN}[INFO]${C_RESET} %s\n" "$*"; }
+log_ok()    { append_log "OK" "$*"; [[ $RICH_OUTPUT -eq 0 ]] && printf "${C_GREEN}[OK]${C_RESET}   %s\n" "$*"; }
+log_warn()  { append_log "AVISO" "$*"; [[ $RICH_OUTPUT -eq 0 ]] && printf "${C_YELLOW}[AVISO]${C_RESET} %s\n" "$*"; }
+log_err()   { append_log "ERRO" "$*"; printf "${C_RED}[ERRO]${C_RESET} %s\n" "$*" >&2; }
 
 # ------------------------------------------------------------------------------
 # Parse de argumentos
@@ -99,6 +118,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         -g|--graph)
             GRAPH=1
+            shift
+            ;;
+        -rtg|--real-time-graph)
+            REAL_TIME_GRAPH=1
+            shift
+            ;;
+        -ro|--rich-output)
+            RICH_OUTPUT=1
             shift
             ;;
         -q|--quiet)
@@ -204,15 +231,16 @@ check_permissions_and_sources() {
     fi
 
     if [[ $EUID -ne 0 && ${#locked_sources[@]} -gt 0 ]]; then
-        echo
+        [[ $RICH_OUTPUT -eq 0 ]] && echo
         log_warn "Executando sem privilégios de root (UID=$EUID)."
         log_warn "As seguintes fontes reais estão bloqueadas por permissão:"
         for src in "${locked_sources[@]}"; do
-            printf "        - %s\n" "$src"
+            append_log "AVISO" "  - $src"
+            [[ $RICH_OUTPUT -eq 0 ]] && printf "        - %s\n" "$src"
         done
         log_warn "Sem acesso ao RAPL, o consumo de CPU/RAM será ESTIMADO (utilização/frequência/TDP)."
-        log_info "Para precisão máxima com sensores reais, execute:"
-        printf "        ${C_BOLD}sudo %s %s${C_RESET}\n\n" "$0" "$MINUTES"
+        log_info "Para precisão máxima com sensores reais, execute: sudo $0 $MINUTES"
+        [[ $RICH_OUTPUT -eq 0 ]] && echo
     elif [[ $EUID -eq 0 ]]; then
         log_ok "Privilégios root detectados — acesso completo a RAPL/sysfs habilitado."
     fi
@@ -437,10 +465,12 @@ import json
 import math
 import os
 import platform
+import queue
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -858,11 +888,356 @@ def render_line_chart(series, width=64, height=14):
     lines.append(f"           Mín: {min(vals):.2f} W | Média: {sum(vals)/len(vals):.2f} W | Pico: {max(vals):.2f} W")
     return "\n".join(lines)
 
+def compute_snapshot_rows(stats, elapsed_s, sample_idx):
+    excluded = {"CPU Cores", "CPU Uncore"}
+    total_energy_j = sum(
+        v["energy_j"] for k, v in stats.items()
+        if k not in excluded and not k.startswith("Bateria")
+    )
+    total_avg_w = total_energy_j / max(0.1, elapsed_s)
+    total_peak_w = 0.0
+    for i in range(sample_idx):
+        s_tot = sum(
+            v["samples"][i]
+            for k, v in stats.items()
+            if k not in excluded and not k.startswith("Bateria") and i < len(v["samples"])
+        )
+        if s_tot > total_peak_w:
+            total_peak_w = s_tot
+
+    rows = []
+    real_energy_j = 0.0
+    for comp, v in stats.items():
+        avg_w = v["energy_j"] / max(0.1, elapsed_s)
+        cur_w = v["samples"][-1] if v["samples"] else 0.0
+        wh = v["energy_j"] / 3600.0
+        pct = (v["energy_j"] / total_energy_j * 100.0) if total_energy_j > 0 else 0.0
+        if comp not in excluded and not comp.startswith("Bateria") and v["source"] == "Real":
+            real_energy_j += v["energy_j"]
+        rows.append({
+            "component": comp,
+            "cur_w": cur_w,
+            "avg_w": avg_w,
+            "peak_w": v["peak"],
+            "energy_wh": wh,
+            "energy_j": v["energy_j"],
+            "pct_total": pct,
+            "source": v["source"],
+        })
+    rows.sort(key=lambda r: r["energy_j"], reverse=True)
+    real_pct = (real_energy_j / total_energy_j * 100.0) if total_energy_j > 0 else 0.0
+    return rows, total_avg_w, total_peak_w, total_energy_j, real_pct
+
+def run_rich_tui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_thread, show_rtg, quiet):
+    """Fallback TUI rico usando 'rich' para ambientes headless/SSH ou sem TkAgg."""
+    from rich.console import Console
+    from rich.layout import Layout
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    console = Console()
+    logs = list(startup_logs)
+    latest = None
+    final_info = None
+
+    def make_layout(snap, fin):
+        layout = Layout()
+        if show_rtg:
+            layout.split_column(
+                Layout(name="header", size=5),
+                Layout(name="body", ratio=1),
+                Layout(name="chart", size=17),
+                Layout(name="logs", size=6),
+            )
+        else:
+            layout.split_column(
+                Layout(name="header", size=5),
+                Layout(name="body", ratio=1),
+                Layout(name="logs", size=6),
+            )
+
+        gpus_str = ", ".join(g["name"] for g in hw["gpus"]) if hw["gpus"] else "Nenhuma detectada"
+        hdr_txt = (
+            f"[bold cyan]{hw['hostname']}[/bold cyan] | {hw['distro']} ({hw['kernel']})\n"
+            f"[bold]CPU:[/bold] {hw['cpu_model']} ({hw['cpu_cores']}t, TDP ~{hw['cpu_tdp_w']:.0f}W) | "
+            f"[bold]RAM:[/bold] {hw['ram_gb']} GB ({hw['ram_dimms']}x {hw['ram_type']})\n"
+            f"[bold]GPUs:[/bold] {gpus_str} | [bold]Storage:[/bold] NVMe={hw['nvme_count']} SSD={hw['ssd_count']} HDD={hw['hdd_count']}"
+        )
+        layout["header"].update(Panel(hdr_txt, title="PowerConsume Dashboard (Rich TUI)", border_style="cyan"))
+
+        tbl = Table(expand=True, show_header=True, header_style="bold magenta")
+        tbl.add_column("Componente", style="white")
+        tbl.add_column("Atual (W)", justify="right")
+        tbl.add_column("Média (W)", justify="right")
+        tbl.add_column("Pico (W)", justify="right")
+        tbl.add_column("Energia Wh", justify="right")
+        tbl.add_column("% Total", justify="right")
+        tbl.add_column("Medição", justify="center")
+
+        if snap:
+            for r in snap["rows"]:
+                tag = "*" if r["component"] in {"CPU Cores", "CPU Uncore"} else ""
+                src_style = "green" if r["source"] == "Real" else "yellow"
+                tbl.add_row(
+                    f"{r['component']}{tag}",
+                    f"{r['cur_w']:.2f}",
+                    f"{r['avg_w']:.2f}",
+                    f"{r['peak_w']:.2f}",
+                    f"{r['energy_wh']:.4f}",
+                    f"{r['pct_total']:.1f}%",
+                    f"[{src_style}]{r['source']}[/{src_style}]",
+                )
+            tbl.add_section()
+            tbl.add_row(
+                "[bold]TOTAL[/bold]",
+                f"[bold]{snap['inst_total']:.2f}[/bold]",
+                f"[bold]{snap['total_avg_w']:.2f}[/bold]",
+                f"[bold]{snap['total_peak_w']:.2f}[/bold]",
+                f"[bold]{snap['total_wh']:.4f}[/bold]",
+                "[bold]100.0%[/bold]",
+                "[bold]Total[/bold]",
+            )
+            pct_done = min(100.0, (snap["elapsed"] / max(0.1, duration_s)) * 100.0)
+            status_title = (
+                f"Componentes | {snap['elapsed']:.1f}s / {duration_s:.0f}s ({pct_done:.0f}%) | "
+                f"Amostras: {snap['sample_idx']} | CPU: {snap['cpu_util']*100:.1f}% | Real: {snap['real_pct']:.1f}%"
+            )
+        else:
+            status_title = "Componentes | Aguardando primeira amostra..."
+
+        layout["body"].update(Panel(tbl, title=status_title, border_style="blue"))
+
+        if show_rtg:
+            if snap and snap["series"]:
+                chart_txt = render_line_chart(snap["series"], width=68, height=11)
+            else:
+                chart_txt = "Aguardando amostras para gráfico em tempo real..."
+            layout["chart"].update(Panel(Text(chart_txt, style="green"), title="Gráfico em Tempo Real (-rtg)", border_style="green"))
+
+        log_lines = logs[-4:]
+        if fin:
+            log_lines.append(f"[bold green]Concluído![/bold green] CSV: {fin['csv']} | JSON: {fin['json']} | TXT: {fin['txt']}")
+        layout["logs"].update(Panel("\n".join(log_lines) or "Sem logs.", title="Logs e Relatórios", border_style="yellow"))
+        return layout
+
+    with Live(make_layout(latest, final_info), console=console, refresh_per_second=4, screen=False) as live:
+        while worker_thread.is_alive() or not ui_queue.empty():
+            try:
+                msg = ui_queue.get(timeout=0.2)
+                if msg["type"] == "sample":
+                    latest = msg
+                elif msg["type"] == "log":
+                    logs.append(msg["text"])
+                elif msg["type"] == "done":
+                    final_info = msg
+                live.update(make_layout(latest, final_info))
+            except queue.Empty:
+                if final_info is not None and not worker_thread.is_alive():
+                    break
+
+def run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_thread, show_rtg, quiet):
+    """Dashboard gráfico interativo usando Tkinter + Matplotlib (TkAgg)."""
+    import matplotlib
+    matplotlib.use("TkAgg")
+    import tkinter as tk
+    from tkinter import ttk
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from matplotlib.figure import Figure
+
+    root = tk.Tk()
+    root.title(f"PowerConsume Dashboard - {hw['hostname']}")
+    root.geometry("1220x780")
+    root.configure(bg="#111827")
+
+    def on_close():
+        global STOP_REQUESTED
+        STOP_REQUESTED = True
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+
+    style = ttk.Style()
+    style.theme_use("clam")
+    style.configure("Treeview", background="#1f2937", foreground="#f3f4f6", fieldbackground="#1f2937", rowheight=24)
+    style.configure("Treeview.Heading", background="#374151", foreground="#f9fafb", font=("Sans", 9, "bold"))
+    style.configure("TProgressbar", troughcolor="#1f2937", background="#10b981")
+
+    # Header
+    hdr_frame = tk.Frame(root, bg="#1f2937", padx=12, pady=8)
+    hdr_frame.pack(fill="x", padx=10, pady=(10, 5))
+    gpus_str = ", ".join(g["name"] for g in hw["gpus"]) if hw["gpus"] else "Nenhuma"
+    tk.Label(
+        hdr_frame,
+        text=f"PowerConsume v1.1.0  |  {hw['hostname']}  |  {hw['distro']} ({hw['kernel']})",
+        fg="#38bdf8", bg="#1f2937", font=("Sans", 12, "bold"), anchor="w"
+    ).pack(fill="x")
+    tk.Label(
+        hdr_frame,
+        text=f"CPU: {hw['cpu_model']} ({hw['cpu_cores']} threads, TDP ~{hw['cpu_tdp_w']:.0f}W)  |  RAM: {hw['ram_gb']} GB ({hw['ram_dimms']}x {hw['ram_type']})  |  GPUs: {gpus_str}",
+        fg="#d1d5db", bg="#1f2937", font=("Sans", 9), anchor="w"
+    ).pack(fill="x")
+
+    # Progress + KPIs
+    kpi_frame = tk.Frame(root, bg="#111827", padx=10, pady=4)
+    kpi_frame.pack(fill="x")
+
+    prog_var = tk.DoubleVar(value=0.0)
+    prog_bar = ttk.Progressbar(kpi_frame, variable=prog_var, maximum=100.0)
+    prog_bar.pack(fill="x", pady=(0, 6))
+
+    kpi_lbl = tk.Label(
+        kpi_frame,
+        text="Aguardando primeira amostra...",
+        fg="#10b981", bg="#111827", font=("Monospace", 10, "bold"), anchor="w"
+    )
+    kpi_lbl.pack(fill="x")
+
+    # Main content: Chart (left) + Table (right)
+    main_frame = tk.Frame(root, bg="#111827")
+    main_frame.pack(fill="both", expand=True, padx=10, pady=5)
+
+    chart_frame = tk.Frame(main_frame, bg="#1f2937")
+    chart_frame.pack(side="left", fill="both", expand=True, padx=(0, 6))
+
+    fig = Figure(figsize=(6.2, 4.3), dpi=100, facecolor="#1f2937")
+    ax = fig.add_subplot(111)
+    ax.set_facecolor("#111827")
+    ax.tick_params(colors="#d1d5db", labelsize=8)
+    for spine in ax.spines.values():
+        spine.set_color("#4b5563")
+    ax.grid(True, linestyle="--", alpha=0.25, color="#9ca3af")
+    canvas = FigureCanvasTkAgg(fig, master=chart_frame)
+    canvas.get_tk_widget().pack(fill="both", expand=True, padx=4, pady=4)
+
+    table_frame = tk.Frame(main_frame, bg="#1f2937", width=500)
+    table_frame.pack(side="right", fill="both", expand=False)
+
+    cols = ("comp", "cur", "avg", "peak", "wh", "pct", "src")
+    tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=14)
+    headers = [("comp", "Componente", 145), ("cur", "Atual W", 65), ("avg", "Média W", 65),
+               ("peak", "Pico W", 65), ("wh", "Wh", 68), ("pct", "%", 52), ("src", "Fonte", 68)]
+    for cid, ctitle, cwidth in headers:
+        tree.heading(cid, text=ctitle)
+        tree.column(cid, width=cwidth, anchor="w" if cid == "comp" else "e")
+    tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+    # Logs panel
+    log_frame = tk.Frame(root, bg="#1f2937", padx=8, pady=6)
+    log_frame.pack(fill="x", padx=10, pady=(0, 10))
+    tk.Label(log_frame, text="Logs & Relatórios", fg="#fbbf24", bg="#1f2937", font=("Sans", 9, "bold"), anchor="w").pack(fill="x")
+    log_box = tk.Text(log_frame, height=5, bg="#111827", fg="#e5e7eb", font=("Monospace", 8), relief="flat")
+    log_box.pack(fill="x", pady=(2, 0))
+    for line in startup_logs:
+        log_box.insert("end", line + "\n")
+    log_box.see("end")
+    log_box.configure(state="disabled")
+
+    def append_log_box(msg):
+        log_box.configure(state="normal")
+        log_box.insert("end", msg + "\n")
+        log_box.see("end")
+        log_box.configure(state="disabled")
+
+    done_state = {"finished": False}
+
+    def poll_queue():
+        updated_snap = None
+        try:
+            while True:
+                msg = ui_queue.get_nowait()
+                if msg["type"] == "sample":
+                    updated_snap = msg
+                elif msg["type"] == "log":
+                    append_log_box(msg["text"])
+                elif msg["type"] == "done":
+                    done_state["finished"] = True
+                    append_log_box(f"[OK] Concluído! CSV: {msg['csv']}")
+                    append_log_box(f"[OK] JSON: {msg['json']} | TXT: {msg['txt']}")
+                    if quiet:
+                        root.after(400, root.destroy)
+                        return
+        except queue.Empty:
+            pass
+
+        if updated_snap:
+            s = updated_snap
+            pct_done = min(100.0, (s["elapsed"] / max(0.1, duration_s)) * 100.0)
+            prog_var.set(pct_done)
+            kpi_lbl.config(
+                text=(
+                    f"Tempo: {s['elapsed']:.1f}s / {duration_s:.0f}s ({pct_done:.0f}%)  |  "
+                    f"Atual: {s['inst_total']:.2f} W  |  Média: {s['total_avg_w']:.2f} W  |  "
+                    f"Pico: {s['total_peak_w']:.2f} W  |  Energia: {s['total_wh']:.4f} Wh ({s['total_j']:.0f} J)  |  "
+                    f"Real: {s['real_pct']:.1f}%"
+                )
+            )
+
+            for item in tree.get_children():
+                tree.delete(item)
+            for r in s["rows"]:
+                tag = "*" if r["component"] in {"CPU Cores", "CPU Uncore"} else ""
+                tree.insert("", "end", values=(
+                    f"{r['component']}{tag}",
+                    f"{r['cur_w']:.2f}",
+                    f"{r['avg_w']:.2f}",
+                    f"{r['peak_w']:.2f}",
+                    f"{r['energy_wh']:.4f}",
+                    f"{r['pct_total']:.1f}%",
+                    r["source"],
+                ))
+            tree.insert("", "end", values=(
+                "TOTAL",
+                f"{s['inst_total']:.2f}",
+                f"{s['total_avg_w']:.2f}",
+                f"{s['total_peak_w']:.2f}",
+                f"{s['total_wh']:.4f}",
+                "100.0%",
+                "Total",
+            ))
+
+            ax.clear()
+            ax.set_facecolor("#111827")
+            ax.tick_params(colors="#d1d5db", labelsize=8)
+            ax.grid(True, linestyle="--", alpha=0.25, color="#9ca3af")
+            if show_rtg and s["series"]:
+                ts_vals = [p[0] for p in s["series"]]
+                tot_vals = [p[1] for p in s["series"]]
+                cpu_vals = s["cpu_series"]
+                gpu_vals = s["gpu_series"]
+                ax.plot(ts_vals, tot_vals, color="#10b981", linewidth=2.0, label="Total (W)")
+                if cpu_vals and len(cpu_vals) == len(ts_vals):
+                    ax.plot(ts_vals, cpu_vals, color="#38bdf8", linewidth=1.4, label="CPU Pkg (W)")
+                if gpu_vals and len(gpu_vals) == len(ts_vals) and any(v > 0 for v in gpu_vals):
+                    ax.plot(ts_vals, gpu_vals, color="#f59e0b", linewidth=1.4, label="GPU (W)")
+                ax.set_title("Potência em Tempo Real (W) x Tempo (s)", color="#f9fafb", fontsize=10, fontweight="bold")
+                ax.set_xlabel("Tempo (s)", color="#d1d5db", fontsize=8)
+                ax.set_ylabel("Potência (W)", color="#d1d5db", fontsize=8)
+                ax.legend(loc="upper left", facecolor="#1f2937", edgecolor="#4b5563", labelcolor="#f3f4f6", fontsize=8)
+            else:
+                main_rows = [r for r in s["rows"] if r["component"] not in {"CPU Cores", "CPU Uncore"} and not r["component"].startswith("Bateria")][:8]
+                if main_rows:
+                    names = [r["component"] for r in reversed(main_rows)]
+                    vals = [r["avg_w"] for r in reversed(main_rows)]
+                    colors = ["#10b981" if r["source"] == "Real" else "#f59e0b" for r in reversed(main_rows)]
+                    ax.barh(names, vals, color=colors)
+                    ax.set_title("Consumo Médio por Componente (W)", color="#f9fafb", fontsize=10, fontweight="bold")
+                    ax.set_xlabel("Média (W)", color="#d1d5db", fontsize=8)
+            fig.tight_layout()
+            canvas.draw_idle()
+
+        if not done_state["finished"] or worker_thread.is_alive():
+            root.after(200, poll_queue)
+
+    root.after(150, poll_queue)
+    root.mainloop()
+
 # ------------------------------------------------------------------------------
 # Loop principal de amostragem e agregação
 # ------------------------------------------------------------------------------
 def main():
-    if len(sys.argv) < 6:
+    if len(sys.argv) < 8:
         sys.exit(1)
 
     minutes = float(sys.argv[1])
@@ -870,21 +1245,26 @@ def main():
     output_dir = sys.argv[3]
     quiet = int(sys.argv[4]) == 1
     show_graph = int(sys.argv[5]) == 1
-    c_helper = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else ""
+    real_time_graph = int(sys.argv[6]) == 1
+    rich_output = int(sys.argv[7]) == 1
+    c_helper = sys.argv[8] if len(sys.argv) > 8 and sys.argv[8] else ""
+
+    startup_logs = [ln for ln in os.environ.get("PC_STARTUP_LOGS", "").splitlines() if ln.strip()]
 
     duration_s = minutes * 60.0
     hw = detect_hardware()
 
-    print(f"\n=== Descoberta de Hardware ===")
-    print(f"Sistema   : {hw['distro']} ({hw['kernel']}, {hw['arch']})")
-    print(f"CPU       : {hw['cpu_model']} ({hw['cpu_cores']} threads, TDP ref. ~{hw['cpu_tdp_w']:.0f}W)")
-    print(f"Memória   : {hw['ram_gb']} GB ({hw['ram_dimms']}x módulos {hw['ram_type']})")
-    if hw["gpus"]:
-        print("GPUs      : " + ", ".join(g["name"] for g in hw["gpus"]))
-    print(f"Storage   : NVMe={hw['nvme_count']}, SSD={hw['ssd_count']}, HDD={hw['hdd_count']}")
-    print(f"Rede      : Eth={len(hw['net_ifaces'])}, Wi-Fi={len(hw['wifi_ifaces'])}")
-    print(f"Coletor   : {'C (sys_sampler)' if c_helper else 'Python 3 nativo'}")
-    print(f"Duração   : {minutes} min ({duration_s:.0f}s) | Intervalo: {interval}s\n")
+    if not rich_output:
+        print(f"\n=== Descoberta de Hardware ===")
+        print(f"Sistema   : {hw['distro']} ({hw['kernel']}, {hw['arch']})")
+        print(f"CPU       : {hw['cpu_model']} ({hw['cpu_cores']} threads, TDP ref. ~{hw['cpu_tdp_w']:.0f}W)")
+        print(f"Memória   : {hw['ram_gb']} GB ({hw['ram_dimms']}x módulos {hw['ram_type']})")
+        if hw["gpus"]:
+            print("GPUs      : " + ", ".join(g["name"] for g in hw["gpus"]))
+        print(f"Storage   : NVMe={hw['nvme_count']}, SSD={hw['ssd_count']}, HDD={hw['hdd_count']}")
+        print(f"Rede      : Eth={len(hw['net_ifaces'])}, Wi-Fi={len(hw['wifi_ifaces'])}")
+        print(f"Coletor   : {'C (sys_sampler)' if c_helper else 'Python 3 nativo'}")
+        print(f"Duração   : {minutes} min ({duration_s:.0f}s) | Intervalo: {interval}s\n")
 
     def get_sys_sample():
         if c_helper:
@@ -910,6 +1290,9 @@ def main():
     # Acumuladores por componente: {name: {"samples": [], "energy_j": 0.0, "peak": 0.0, "source": "Real"|"Estimado"}}
     stats = {}
     total_series = []
+    cpu_series = []
+    gpu_series = []
+    state = {"sample_idx": 0, "prev_sys": prev_sys}
 
     def add_metric(comp, watts, dt, source):
         if watts is None:
@@ -925,205 +1308,291 @@ def main():
         if source == "Real":
             s["source"] = "Real"
 
-    sample_idx = 0
-    while not STOP_REQUESTED:
-        now_mono = time.monotonic()
-        if now_mono >= end_mono:
-            break
+    def collect_loop(ui_queue=None):
+        nonlocal prev_rapl, prev_disk, prev_eth_bytes, prev_wifi_bytes
+        prev_sys_l = state["prev_sys"]
+        sample_idx = 0
+        rtg_lines_drawn = 0
+        is_tty = sys.stdout.isatty()
 
-        next_tick = start_mono + (sample_idx + 1) * interval
-        sleep_s = min(next_tick - now_mono, end_mono - now_mono)
-        if sleep_s > 0.01:
-            time.sleep(sleep_s)
-
-        cur_sys = get_sys_sample()
-        dt = max(0.05, cur_sys["ts"] - prev_sys["ts"])
-        sample_idx += 1
-
-        # 1. CPU Utilization & Frequency
-        cs_prev = prev_sys.get("cpu_stat", {})
-        cs_cur = cur_sys.get("cpu_stat", {})
-        cpu_util = 0.05
-        if "total" in cs_cur and "total" in cs_prev and cs_cur["total"] > cs_prev["total"]:
-            d_tot = cs_cur["total"] - cs_prev["total"]
-            d_act = cs_cur["active"] - cs_prev["active"]
-            cpu_util = max(0.0, min(1.0, d_act / d_tot))
-
-        # 2. RAPL (Package, Core, Uncore, DRAM, Psys)
-        cur_rapl = {r["id"]: r for r in cur_sys.get("rapl", [])}
-        rapl_watts = {}
-        for rid, rcur in cur_rapl.items():
-            if rid in prev_rapl:
-                de = rcur["energy_uj"] - prev_rapl[rid]["energy_uj"]
-                if de < 0 and rcur.get("max_uj", 0) > 0:
-                    de += rcur["max_uj"]
-                if de >= 0:
-                    w = (de / 1e6) / dt
-                    rapl_watts[rcur["name"]] = rapl_watts.get(rcur["name"], 0.0) + w
-
-        pkg_w = None
-        core_w = None
-        uncore_w = None
-        dram_w = None
-        psys_w = None
-
-        for k, v in rapl_watts.items():
-            kl = k.lower()
-            if kl.startswith("package"):
-                pkg_w = (pkg_w or 0.0) + v
-            elif kl == "core":
-                core_w = (core_w or 0.0) + v
-            elif kl == "uncore":
-                uncore_w = (uncore_w or 0.0) + v
-            elif kl == "dram":
-                dram_w = (dram_w or 0.0) + v
-            elif kl == "psys":
-                psys_w = (psys_w or 0.0) + v
-
-        # Verifica se amdgpu hwmon expõe PPT (Package Power Tracking) ou potência dedicada de GPU
-        amdgpu_ppt_w = None
-        amdgpu_gpu_w = None
-        for h in cur_sys.get("hwmon", []):
-            if h["name"] == "amdgpu" and h["metric"] in ("power1_input", "power1_average"):
-                w_val = h["uw"] / 1e6
-                if h.get("label", "").upper() == "PPT":
-                    amdgpu_ppt_w = w_val
-                else:
-                    amdgpu_gpu_w = w_val
+        while not STOP_REQUESTED:
+            now_mono = time.monotonic()
+            if now_mono >= end_mono:
                 break
 
-        # CPU Package / Cores / Uncore
-        if pkg_w is not None:
-            add_metric("CPU Package", pkg_w, dt, "Real")
-            if core_w is not None:
-                add_metric("CPU Cores", core_w, dt, "Real")
-                est_uncore = max(0.0, pkg_w - core_w)
-                if uncore_w is not None:
-                    add_metric("CPU Uncore", uncore_w, dt, "Real")
-                elif est_uncore > 0.1:
-                    add_metric("CPU Uncore", est_uncore, dt, "Estimado")
-        elif amdgpu_ppt_w is not None:
-            # PPT em APUs/iGPUs AMD representa o pacote completo do processador
-            pkg_w = amdgpu_ppt_w
-            add_metric("CPU Package", pkg_w, dt, "Real")
-            add_metric("CPU Cores", pkg_w * 0.72, dt, "Estimado")
-            add_metric("CPU Uncore", pkg_w * 0.28, dt, "Estimado")
-        else:
-            # Estimativa baseada em TDP, utilização e frequência
-            avg_mhz = cur_sys.get("cpufreq", {}).get("avg_mhz", 2500.0)
-            freq_factor = max(0.4, min(1.3, avg_mhz / 3500.0)) if avg_mhz > 0 else 1.0
-            idle_w = hw["cpu_tdp_w"] * 0.12
-            dyn_w = (hw["cpu_tdp_w"] * 0.88) * (cpu_util ** 0.85) * freq_factor
-            pkg_w = idle_w + dyn_w
-            add_metric("CPU Package", pkg_w, dt, "Estimado")
-            add_metric("CPU Cores", pkg_w * 0.72, dt, "Estimado")
-            add_metric("CPU Uncore", pkg_w * 0.28, dt, "Estimado")
+            next_tick = start_mono + (sample_idx + 1) * interval
+            sleep_s = min(next_tick - now_mono, end_mono - now_mono)
+            if sleep_s > 0.01:
+                time.sleep(sleep_s)
 
-        # 3. RAM
-        if dram_w is not None:
-            add_metric("RAM", dram_w, dt, "Real")
-        else:
-            base_per_dimm = 1.6 if hw["ram_type"] == "DDR5" else 1.3
-            est_ram = hw["ram_dimms"] * (base_per_dimm + 1.8 * cpu_util)
-            add_metric("RAM", est_ram, dt, "Estimado")
+            cur_sys = get_sys_sample()
+            dt = max(0.05, cur_sys["ts"] - prev_sys_l["ts"])
+            sample_idx += 1
 
-        # 4. GPU (NVIDIA / AMD / Intel)
-        gpu_total_w = 0.0
-        nv_w = read_nvidia_power() if hw["has_nvidia_smi"] else None
-        if nv_w is not None:
-            add_metric("GPU (NVIDIA)", nv_w, dt, "Real")
-            gpu_total_w += nv_w
+            # 1. CPU Utilization & Frequency
+            cs_prev = prev_sys_l.get("cpu_stat", {})
+            cs_cur = cur_sys.get("cpu_stat", {})
+            cpu_util = 0.05
+            if "total" in cs_cur and "total" in cs_prev and cs_cur["total"] > cs_prev["total"]:
+                d_tot = cs_cur["total"] - cs_prev["total"]
+                d_act = cs_cur["active"] - cs_prev["active"]
+                cpu_util = max(0.0, min(1.0, d_act / d_tot))
 
-        rocm_w = read_rocm_power() if hw["has_rocm_smi"] else None
-        if rocm_w is not None:
-            add_metric("GPU (AMD dGPU)", rocm_w, dt, "Real")
-            gpu_total_w += rocm_w
+            # 2. RAPL (Package, Core, Uncore, DRAM, Psys)
+            cur_rapl = {r["id"]: r for r in cur_sys.get("rapl", [])}
+            rapl_watts = {}
+            for rid, rcur in cur_rapl.items():
+                if rid in prev_rapl:
+                    de = rcur["energy_uj"] - prev_rapl[rid]["energy_uj"]
+                    if de < 0 and rcur.get("max_uj", 0) > 0:
+                        de += rcur["max_uj"]
+                    if de >= 0:
+                        w = (de / 1e6) / dt
+                        rapl_watts[rcur["name"]] = rapl_watts.get(rcur["name"], 0.0) + w
 
-        if amdgpu_gpu_w is not None:
-            add_metric("GPU (AMD)", amdgpu_gpu_w, dt, "Real")
-            gpu_total_w += amdgpu_gpu_w
+            pkg_w = None
+            core_w = None
+            uncore_w = None
+            dram_w = None
+            psys_w = None
 
-        # 5. Storage (NVMe / SSD / HDD)
-        cur_disk = read_disk_sectors()
-        d_sectors = max(0, cur_disk - prev_disk)
-        mb_per_s = (d_sectors * 512.0) / (1024.0 * 1024.0 * dt)
-        if hw["nvme_count"] > 0:
-            nvme_w = hw["nvme_count"] * 0.65 + min(6.0, mb_per_s * 0.008)
-            add_metric("NVMe", nvme_w, dt, "Estimado")
-        if hw["ssd_count"] > 0:
-            ssd_w = hw["ssd_count"] * 0.35 + min(3.0, mb_per_s * 0.005)
-            add_metric("SSD SATA", ssd_w, dt, "Estimado")
-        if hw["hdd_count"] > 0:
-            hdd_w = hw["hdd_count"] * 3.8 + min(5.0, mb_per_s * 0.02)
-            add_metric("HDD", hdd_w, dt, "Estimado")
+            for k, v in rapl_watts.items():
+                kl = k.lower()
+                if kl.startswith("package"):
+                    pkg_w = (pkg_w or 0.0) + v
+                elif kl == "core":
+                    core_w = (core_w or 0.0) + v
+                elif kl == "uncore":
+                    uncore_w = (uncore_w or 0.0) + v
+                elif kl == "dram":
+                    dram_w = (dram_w or 0.0) + v
+                elif kl == "psys":
+                    psys_w = (psys_w or 0.0) + v
 
-        # 6. Rede & Wi-Fi
-        cur_eth = read_net_bytes(hw["net_ifaces"])
-        cur_wifi = read_net_bytes(hw["wifi_ifaces"])
-        if hw["net_ifaces"]:
-            eth_mbps = ((max(0, cur_eth - prev_eth_bytes) * 8.0) / 1e6) / dt
-            up_cnt = sum(1 for i in hw["net_ifaces"] if read_text(f"/sys/class/net/{i}/operstate") == "up")
-            eth_w = up_cnt * 0.8 + min(2.5, eth_mbps * 0.002)
-            add_metric("Rede (Ethernet)", eth_w, dt, "Estimado")
-        if hw["wifi_ifaces"]:
-            wifi_mbps = ((max(0, cur_wifi - prev_wifi_bytes) * 8.0) / 1e6) / dt
-            up_cnt = sum(1 for i in hw["wifi_ifaces"] if read_text(f"/sys/class/net/{i}/operstate") == "up")
-            wifi_w = up_cnt * 0.7 + min(2.8, wifi_mbps * 0.004)
-            add_metric("Wi-Fi", wifi_w, dt, "Estimado")
+            # Verifica se amdgpu hwmon expõe PPT (Package Power Tracking) ou potência dedicada de GPU
+            amdgpu_ppt_w = None
+            amdgpu_gpu_w = None
+            for h in cur_sys.get("hwmon", []):
+                if h["name"] == "amdgpu" and h["metric"] in ("power1_input", "power1_average"):
+                    w_val = h["uw"] / 1e6
+                    if h.get("label", "").upper() == "PPT":
+                        amdgpu_ppt_w = w_val
+                    else:
+                        amdgpu_gpu_w = w_val
+                    break
 
-        # 7. USB Devices
-        usb_w = read_usb_power_est()
-        if usb_w > 0:
-            add_metric("USB Devices", usb_w, dt, "Estimado")
+            # CPU Package / Cores / Uncore
+            if pkg_w is not None:
+                add_metric("CPU Package", pkg_w, dt, "Real")
+                if core_w is not None:
+                    add_metric("CPU Cores", core_w, dt, "Real")
+                    est_uncore = max(0.0, pkg_w - core_w)
+                    if uncore_w is not None:
+                        add_metric("CPU Uncore", uncore_w, dt, "Real")
+                    elif est_uncore > 0.1:
+                        add_metric("CPU Uncore", est_uncore, dt, "Estimado")
+            elif amdgpu_ppt_w is not None:
+                pkg_w = amdgpu_ppt_w
+                add_metric("CPU Package", pkg_w, dt, "Real")
+                add_metric("CPU Cores", pkg_w * 0.72, dt, "Estimado")
+                add_metric("CPU Uncore", pkg_w * 0.28, dt, "Estimado")
+            else:
+                avg_mhz = cur_sys.get("cpufreq", {}).get("avg_mhz", 2500.0)
+                freq_factor = max(0.4, min(1.3, avg_mhz / 3500.0)) if avg_mhz > 0 else 1.0
+                idle_w = hw["cpu_tdp_w"] * 0.12
+                dyn_w = (hw["cpu_tdp_w"] * 0.88) * (cpu_util ** 0.85) * freq_factor
+                pkg_w = idle_w + dyn_w
+                add_metric("CPU Package", pkg_w, dt, "Estimado")
+                add_metric("CPU Cores", pkg_w * 0.72, dt, "Estimado")
+                add_metric("CPU Uncore", pkg_w * 0.28, dt, "Estimado")
 
-        # 8. Placa-mãe / Chipset / VRM
-        if psys_w is not None:
-            plat_w = max(2.0, psys_w - (pkg_w or 0.0) - (dram_w or 0.0))
-            add_metric("Placa-mãe/Chipset", plat_w, dt, "Real")
-        else:
-            chipset_w = 8.5 + (pkg_w + gpu_total_w) * 0.05
-            add_metric("Placa-mãe/Chipset", chipset_w, dt, "Estimado")
+            # 3. RAM
+            if dram_w is not None:
+                add_metric("RAM", dram_w, dt, "Real")
+            else:
+                base_per_dimm = 1.6 if hw["ram_type"] == "DDR5" else 1.3
+                est_ram = hw["ram_dimms"] * (base_per_dimm + 1.8 * cpu_util)
+                add_metric("RAM", est_ram, dt, "Estimado")
 
-        # 9. Display (se notebook)
-        if hw["has_backlight"]:
-            disp_w = read_display_est()
-            if disp_w is not None:
-                add_metric("Display", disp_w, dt, "Estimado")
+            # 4. GPU (NVIDIA / AMD / Intel)
+            gpu_total_w = 0.0
+            nv_w = read_nvidia_power() if hw["has_nvidia_smi"] else None
+            if nv_w is not None:
+                add_metric("GPU (NVIDIA)", nv_w, dt, "Real")
+                gpu_total_w += nv_w
 
-        # 10. Bateria (se notebook)
-        if hw["has_battery"]:
-            bat_w, bat_st = read_battery_power()
-            if bat_w is not None:
-                add_metric(f"Bateria ({bat_st})", bat_w, dt, "Real")
+            rocm_w = read_rocm_power() if hw["has_rocm_smi"] else None
+            if rocm_w is not None:
+                add_metric("GPU (AMD dGPU)", rocm_w, dt, "Real")
+                gpu_total_w += rocm_w
 
-        # Total instantâneo (exclui "CPU Cores", "CPU Uncore" e "Bateria" para não duplicar soma do CPU Package)
-        excluded_from_sum = {"CPU Cores", "CPU Uncore"}
-        inst_total = sum(
-            v["samples"][-1]
-            for k, v in stats.items()
-            if k not in excluded_from_sum and not k.startswith("Bateria")
-        )
-        total_series.append((cur_sys["ts"] - start_mono, inst_total))
+            if amdgpu_gpu_w is not None:
+                add_metric("GPU (AMD)", amdgpu_gpu_w, dt, "Real")
+                gpu_total_w += amdgpu_gpu_w
 
-        if not quiet:
+            # 5. Storage (NVMe / SSD / HDD)
+            cur_disk = read_disk_sectors()
+            d_sectors = max(0, cur_disk - prev_disk)
+            mb_per_s = (d_sectors * 512.0) / (1024.0 * 1024.0 * dt)
+            if hw["nvme_count"] > 0:
+                nvme_w = hw["nvme_count"] * 0.65 + min(6.0, mb_per_s * 0.008)
+                add_metric("NVMe", nvme_w, dt, "Estimado")
+            if hw["ssd_count"] > 0:
+                ssd_w = hw["ssd_count"] * 0.35 + min(3.0, mb_per_s * 0.005)
+                add_metric("SSD SATA", ssd_w, dt, "Estimado")
+            if hw["hdd_count"] > 0:
+                hdd_w = hw["hdd_count"] * 3.8 + min(5.0, mb_per_s * 0.02)
+                add_metric("HDD", hdd_w, dt, "Estimado")
+
+            # 6. Rede & Wi-Fi
+            cur_eth = read_net_bytes(hw["net_ifaces"])
+            cur_wifi = read_net_bytes(hw["wifi_ifaces"])
+            if hw["net_ifaces"]:
+                eth_mbps = ((max(0, cur_eth - prev_eth_bytes) * 8.0) / 1e6) / dt
+                up_cnt = sum(1 for i in hw["net_ifaces"] if read_text(f"/sys/class/net/{i}/operstate") == "up")
+                eth_w = up_cnt * 0.8 + min(2.5, eth_mbps * 0.002)
+                add_metric("Rede (Ethernet)", eth_w, dt, "Estimado")
+            if hw["wifi_ifaces"]:
+                wifi_mbps = ((max(0, cur_wifi - prev_wifi_bytes) * 8.0) / 1e6) / dt
+                up_cnt = sum(1 for i in hw["wifi_ifaces"] if read_text(f"/sys/class/net/{i}/operstate") == "up")
+                wifi_w = up_cnt * 0.7 + min(2.8, wifi_mbps * 0.004)
+                add_metric("Wi-Fi", wifi_w, dt, "Estimado")
+
+            # 7. USB Devices
+            usb_w = read_usb_power_est()
+            if usb_w > 0:
+                add_metric("USB Devices", usb_w, dt, "Estimado")
+
+            # 8. Placa-mãe / Chipset / VRM
+            if psys_w is not None:
+                plat_w = max(2.0, psys_w - (pkg_w or 0.0) - (dram_w or 0.0))
+                add_metric("Placa-mãe/Chipset", plat_w, dt, "Real")
+            else:
+                chipset_w = 8.5 + (pkg_w + gpu_total_w) * 0.05
+                add_metric("Placa-mãe/Chipset", chipset_w, dt, "Estimado")
+
+            # 9. Display (se notebook)
+            if hw["has_backlight"]:
+                disp_w = read_display_est()
+                if disp_w is not None:
+                    add_metric("Display", disp_w, dt, "Estimado")
+
+            # 10. Bateria (se notebook)
+            if hw["has_battery"]:
+                bat_w, bat_st = read_battery_power()
+                if bat_w is not None:
+                    add_metric(f"Bateria ({bat_st})", bat_w, dt, "Real")
+
+            # Total instantâneo (exclui "CPU Cores", "CPU Uncore" e "Bateria" para não duplicar soma do CPU Package)
+            excluded_from_sum = {"CPU Cores", "CPU Uncore"}
+            inst_total = sum(
+                v["samples"][-1]
+                for k, v in stats.items()
+                if k not in excluded_from_sum and not k.startswith("Bateria")
+            )
             elapsed = cur_sys["ts"] - start_mono
             rem = max(0.0, end_mono - cur_sys["ts"])
             cpu_show = stats.get("CPU Package", {}).get("samples", [0.0])[-1]
-            gpu_show = gpu_total_w
-            sys.stdout.write(
-                f"\r[{elapsed:6.1f}s / {duration_s:.0f}s | restam {rem:5.1f}s] "
-                f"Total: {inst_total:6.2f} W | CPU: {cpu_show:5.2f} W | GPU: {gpu_show:5.2f} W | CPU util: {cpu_util*100:4.1f}%   "
-            )
-            sys.stdout.flush()
 
-        prev_sys = cur_sys
-        prev_rapl = cur_rapl
-        prev_disk = cur_disk
-        prev_eth_bytes = cur_eth
-        prev_wifi_bytes = cur_wifi
+            total_series.append((elapsed, inst_total))
+            cpu_series.append(cpu_show)
+            gpu_series.append(gpu_total_w)
 
-    if not quiet:
-        print()
+            if ui_queue is not None:
+                rows_s, t_avg, t_peak, t_j, r_pct = compute_snapshot_rows(stats, elapsed, sample_idx)
+                ui_queue.put({
+                    "type": "sample",
+                    "elapsed": elapsed,
+                    "sample_idx": sample_idx,
+                    "inst_total": inst_total,
+                    "total_avg_w": t_avg,
+                    "total_peak_w": t_peak,
+                    "total_j": t_j,
+                    "total_wh": t_j / 3600.0,
+                    "real_pct": r_pct,
+                    "cpu_util": cpu_util,
+                    "rows": rows_s,
+                    "series": list(total_series),
+                    "cpu_series": list(cpu_series),
+                    "gpu_series": list(gpu_series),
+                })
+            elif real_time_graph:
+                status_line = (
+                    f"[{elapsed:6.1f}s / {duration_s:.0f}s | restam {rem:5.1f}s] "
+                    f"Total: {inst_total:6.2f} W | CPU: {cpu_show:5.2f} W | GPU: {gpu_total_w:5.2f} W | CPU util: {cpu_util*100:4.1f}%"
+                )
+                chart_block = render_line_chart(total_series, width=64, height=10)
+                frame = status_line + "\n" + chart_block + "\n"
+                if is_tty and rtg_lines_drawn > 0:
+                    sys.stdout.write(f"\033[{rtg_lines_drawn}A\033[J")
+                sys.stdout.write(frame)
+                sys.stdout.flush()
+                rtg_lines_drawn = frame.count("\n")
+            elif not quiet:
+                sys.stdout.write(
+                    f"\r[{elapsed:6.1f}s / {duration_s:.0f}s | restam {rem:5.1f}s] "
+                    f"Total: {inst_total:6.2f} W | CPU: {cpu_show:5.2f} W | GPU: {gpu_total_w:5.2f} W | CPU util: {cpu_util*100:4.1f}%   "
+                )
+                sys.stdout.flush()
+
+            prev_sys_l = cur_sys
+            prev_rapl = cur_rapl
+            prev_disk = cur_disk
+            prev_eth_bytes = cur_eth
+            prev_wifi_bytes = cur_wifi
+            state["sample_idx"] = sample_idx
+            state["prev_sys"] = prev_sys_l
+
+        if ui_queue is None and not real_time_graph and not quiet:
+            print()
+
+    ui_queue = None
+    worker_thread = None
+
+    if rich_output:
+        ui_queue = queue.Queue()
+
+        def worker_with_reports():
+            collect_loop(ui_queue=ui_queue)
+            # Sinaliza término ao UI; relatórios são gerados logo após
+            if state["sample_idx"] > 0:
+                ts_tag = start_wall.strftime("%Y%m%d_%H%M%S")
+                ui_queue.put({
+                    "type": "done",
+                    "csv": os.path.join(output_dir, f"power_report_{ts_tag}.csv"),
+                    "json": os.path.join(output_dir, f"power_report_{ts_tag}.json"),
+                    "txt": os.path.join(output_dir, f"power_report_{ts_tag}.txt"),
+                })
+
+        worker_thread = threading.Thread(target=worker_with_reports, daemon=True)
+        worker_thread.start()
+
+        has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        gui_ok = False
+        if has_display:
+            try:
+                import matplotlib  # noqa: F401
+                import tkinter  # noqa: F401
+                gui_ok = True
+            except Exception:
+                gui_ok = False
+
+        if gui_ok:
+            run_gui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_thread, real_time_graph, quiet)
+        else:
+            try:
+                import rich  # noqa: F401
+                run_rich_tui_dashboard(hw, duration_s, interval, startup_logs, ui_queue, worker_thread, real_time_graph, quiet)
+            except ImportError:
+                print("[AVISO] Nem TkAgg nem 'rich' disponíveis; aguardando coleta em modo padrão...")
+                worker_thread.join()
+
+        worker_thread.join(timeout=2.0)
+    else:
+        collect_loop(ui_queue=None)
+
+    sample_idx = state["sample_idx"]
+    prev_sys = state["prev_sys"]
 
     if sample_idx == 0:
         print("Nenhuma amostra coletada.")
@@ -1278,7 +1747,8 @@ build_c_helper
 build_python_engine
 
 export PC_DISTRO="$DISTRO_NAME"
-python3 "$WORK_DIR/power_engine.py" "$MINUTES" "$DEFAULT_INTERVAL" "$OUTPUT_DIR" "$QUIET" "$GRAPH" "$C_HELPER_BIN" &
+export PC_STARTUP_LOGS="$STARTUP_LOGS"
+python3 "$WORK_DIR/power_engine.py" "$MINUTES" "$DEFAULT_INTERVAL" "$OUTPUT_DIR" "$QUIET" "$GRAPH" "$REAL_TIME_GRAPH" "$RICH_OUTPUT" "$C_HELPER_BIN" &
 CHILD_PID=$!
 wait "$CHILD_PID"
 EXIT_CODE=$?

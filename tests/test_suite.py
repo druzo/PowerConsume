@@ -29,6 +29,8 @@ class TestPowerConsumeCLI(unittest.TestCase):
         res = subprocess.run([SCRIPT_PATH, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(res.returncode, 0)
         self.assertIn("--graph", res.stdout)
+        self.assertIn("--real-time-graph", res.stdout)
+        self.assertIn("--rich-output", res.stdout)
         self.assertIn("--interval", res.stdout)
         self.assertIn("--output-dir", res.stdout)
 
@@ -108,6 +110,20 @@ class TestCHelperAndCalculations(unittest.TestCase):
         watts = (de / 1e6) / dt
         self.assertAlmostEqual(watts, 0.2, places=6)
 
+    def test_compute_snapshot_rows_accuracy(self):
+        stats = {
+            "CPU Package": {"samples": [40.0, 60.0], "energy_j": 100.0, "peak": 60.0, "source": "Real"},
+            "CPU Cores": {"samples": [30.0, 45.0], "energy_j": 75.0, "peak": 45.0, "source": "Estimado"},
+            "GPU (NVIDIA)": {"samples": [50.0, 50.0], "energy_j": 100.0, "peak": 50.0, "source": "Real"},
+            "RAM": {"samples": [10.0, 10.0], "energy_j": 20.0, "peak": 10.0, "source": "Estimado"},
+        }
+        rows, t_avg, t_peak, t_j, real_pct = self.engine.compute_snapshot_rows(stats, elapsed_s=2.0, sample_idx=2)
+        self.assertAlmostEqual(t_j, 220.0, places=4)
+        self.assertAlmostEqual(t_avg, 110.0, places=4)
+        self.assertAlmostEqual(t_peak, 120.0, places=4)
+        self.assertAlmostEqual(real_pct, (200.0 / 220.0) * 100.0, places=2)
+        self.assertEqual(len(rows), 4)
+
 
 class TestEndToEndReports(unittest.TestCase):
     def setUp(self):
@@ -173,6 +189,52 @@ class TestEndToEndReports(unittest.TestCase):
         self.assertIn("| TOTAL", txt)
         self.assertIn("=== Resumo Energético Final ===", txt)
         self.assertIn("=== Gráfico de Potência Total (W) x Tempo ===", txt)
+
+    def test_real_time_graph_flag_streaming(self):
+        res = subprocess.run(
+            [SCRIPT_PATH, "0.04", "-i", "0.5", "-rtg", "-o", self.out_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"Falha com -rtg: {res.stderr}\n{res.stdout}")
+        self.assertIn("=== Gráfico de Potência Total (W) x Tempo ===", res.stdout)
+        self.assertEqual(len(glob.glob(os.path.join(self.out_dir, "power_report_*.json"))), 1)
+
+    def test_rich_output_headless_with_rtg(self):
+        env = os.environ.copy()
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        res = subprocess.run(
+            [SCRIPT_PATH, "0.04", "-i", "0.5", "-ro", "-rtg", "-q", "-o", self.out_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"Falha com -ro -rtg headless: {res.stderr}\n{res.stdout}")
+        self.assertEqual(len(glob.glob(os.path.join(self.out_dir, "power_report_*.csv"))), 1)
+        self.assertEqual(len(glob.glob(os.path.join(self.out_dir, "power_report_*.json"))), 1)
+        self.assertEqual(len(glob.glob(os.path.join(self.out_dir, "power_report_*.txt"))), 1)
+
+    def test_rich_output_headless_without_rtg(self):
+        env = os.environ.copy()
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        res = subprocess.run(
+            [SCRIPT_PATH, "0.04", "-i", "0.5", "--rich-output", "-q", "-o", self.out_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"Falha com --rich-output headless: {res.stderr}\n{res.stdout}")
+        self.assertEqual(len(glob.glob(os.path.join(self.out_dir, "power_report_*.csv"))), 1)
+        self.assertEqual(len(glob.glob(os.path.join(self.out_dir, "power_report_*.json"))), 1)
+        self.assertEqual(len(glob.glob(os.path.join(self.out_dir, "power_report_*.txt"))), 1)
 
 
 if __name__ == "__main__":

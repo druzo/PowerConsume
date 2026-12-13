@@ -43,6 +43,8 @@ chmod +x power_consume.sh
 | `-i, --interval <seg>` | Intervalo de amostragem em segundos (padrão: `1`) |
 | `-o, --output-dir <dir>` | Diretório de saída para os relatórios CSV, JSON e TXT (padrão: `.`) |
 | `-g, --graph` | Exibe gráfico em linha (`Potência W x Tempo`) ao final e no `.txt` |
+| `-rtg, --real-time-graph` | Exibe gráfico em linha atualizado em tempo real durante a coleta |
+| `-ro, --rich-output` | Substitui a saída console por dashboard gráfico (`Matplotlib`/`Tkinter` ou `Rich` TUI em headless); integra o gráfico ao vivo quando usado com `-rtg` |
 | `-q, --quiet` | Suprime o progresso ao vivo segundo a segundo |
 | `-h, --help` | Exibe a mensagem de ajuda |
 
@@ -64,6 +66,13 @@ Monitorar com intervalo de 0.5 segundos em modo silencioso:
 
 ```bash
 sudo ./power_consume.sh 2 -i 0.5 -q -g
+```
+
+Monitorar com gráfico em tempo real no terminal (`-rtg`) ou dashboard gráfico integrado (`-ro -rtg`):
+
+```bash
+./power_consume.sh 2 -rtg
+./power_consume.sh 2 -ro -rtg
 ```
 
 ## Permissões
