@@ -91,8 +91,10 @@ sudo ./power_consume.sh 5 -i 0.5 -ro -rtg
 ### Modos de Visualização em Tempo Real (`-rtg` e `-ro`)
 
 - **`-rtg` / `--real-time-graph` (Terminal ao vivo)**: Atualiza continuamente no terminal a barra de status instantânea e um gráfico em linha (`Potência Total (W) x Tempo`) a cada nova amostra coletada, sem depender de servidor gráfico.
-- **`-ro` / `--rich-output` (Dashboard Gráfico)**: Substitui a saída padrão do console por um painel visual em Python (`Tkinter` + `Matplotlib TkAgg` quando há `DISPLAY`/`WAYLAND_DISPLAY`, ou `Rich` TUI em ambientes headless/SSH), exibindo hardware detectado, barra de progresso, KPIs ao vivo, tabela de componentes, logs de diagnóstico/permissões e gráfico de barras por componente.
-- **`-ro -rtg` (Combinados)**: Integra o gráfico de linha em tempo real (com curvas de **Total**, **CPU Package** e **GPU**) diretamente dentro do dashboard gráfico, com coleta assíncrona em thread dedicada para manter baixa latência sem interromper as medições.
+- **`-ro` / `--rich-output` (Dashboard Gráfico)**: Substitui a saída padrão do console por um painel visual em Python (`Tkinter` + `Matplotlib TkAgg` quando há `DISPLAY`/`WAYLAND_DISPLAY`, ou `Rich` TUI em ambientes headless/SSH), exibindo hardware detectado, barra de progresso, KPIs ao vivo, tabela de componentes em layout vertical acima do gráfico e logs de diagnóstico/permissões.
+  - **Layout vertical responsivo**: tabela no topo utilizando 100% da largura disponível e gráfico em largura total logo abaixo, adaptando-se automaticamente a diferentes resoluções de tela ou terminal.
+  - **Tabela estilo planilha (sem truncamento)**: colunas com largura autoajustada a partir do cabeçalho e do conteúdo (sem larguras fixas), quebra automática de texto (*word wrap*) em todas as células e altura dinâmica por linha calculada conforme a célula com maior conteúdo a cada atualização.
+- **`-ro -rtg` (Combinados)**: Integra o gráfico de linha em tempo real (com curvas de **Total**, **CPU Package** e **GPU**) em largura total abaixo da tabela, atualizando continuamente sem interferir na visualização dos dados tabulares, com coleta assíncrona em thread dedicada.
 
 ## Permissões
 
