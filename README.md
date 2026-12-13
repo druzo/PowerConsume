@@ -18,13 +18,15 @@ Script shell modular para Linux que monitora, mede e estima o consumo energétic
   - Compila automaticamente um auxiliar nativo em C (`gcc`) para leitura rápida de `sysfs`/`procfs`, com fallback transparente para Python 3.
 - **Relatórios e Visualização**:
   - Tabela consolidada no terminal (`Média W`, `Pico W`, `Energia Wh`, `Energia J`, `% Total`, `Medição`)
-  - Gráfico em linha opcional (`Potência Total (W) x Tempo`) via `-g` / `--graph`
+  - Gráfico em linha opcional ao final (`-g` / `--graph`) ou em tempo real (`-rtg` / `--real-time-graph`)
+  - Dashboard gráfico interativo (`-ro` / `--rich-output`) com `Matplotlib`/`Tkinter` e fallback `Rich` TUI para ambientes headless
   - Exportação automática em **CSV**, **JSON** e **TXT**
 
 ## Requisitos
 
 - **Obrigatório**: `bash`, `python3`
 - **Recomendado**: `gcc` (para compilação automática do coletor C de baixo overhead)
+- **Para `-ro` / `--rich-output`**: `matplotlib` + `tkinter` (dashboard gráfico desktop) e/ou `rich` (fallback TUI em sessões SSH/headless)
 - **Opcionais (detecção automática)**: `nvidia-smi`, `rocm-smi`, `lm-sensors`, `turbostat`, `ipmitool`
 
 Compatível com Ubuntu, Debian, Fedora, Arch, Rocky e AlmaLinux.
@@ -68,12 +70,29 @@ Monitorar com intervalo de 0.5 segundos em modo silencioso:
 sudo ./power_consume.sh 2 -i 0.5 -q -g
 ```
 
-Monitorar com gráfico em tempo real no terminal (`-rtg`) ou dashboard gráfico integrado (`-ro -rtg`):
+Monitorar com gráfico em tempo real no terminal (`-rtg`):
 
 ```bash
 ./power_consume.sh 2 -rtg
-./power_consume.sh 2 -ro -rtg
 ```
+
+Monitorar usando apenas o dashboard gráfico (`-ro`):
+
+```bash
+./power_consume.sh 2 -ro
+```
+
+Combinar dashboard gráfico com gráfico de linha em tempo real integrado (`-ro -rtg`) e coleta a cada 0.5s:
+
+```bash
+sudo ./power_consume.sh 5 -i 0.5 -ro -rtg
+```
+
+### Modos de Visualização em Tempo Real (`-rtg` e `-ro`)
+
+- **`-rtg` / `--real-time-graph` (Terminal ao vivo)**: Atualiza continuamente no terminal a barra de status instantânea e um gráfico em linha (`Potência Total (W) x Tempo`) a cada nova amostra coletada, sem depender de servidor gráfico.
+- **`-ro` / `--rich-output` (Dashboard Gráfico)**: Substitui a saída padrão do console por um painel visual em Python (`Tkinter` + `Matplotlib TkAgg` quando há `DISPLAY`/`WAYLAND_DISPLAY`, ou `Rich` TUI em ambientes headless/SSH), exibindo hardware detectado, barra de progresso, KPIs ao vivo, tabela de componentes, logs de diagnóstico/permissões e gráfico de barras por componente.
+- **`-ro -rtg` (Combinados)**: Integra o gráfico de linha em tempo real (com curvas de **Total**, **CPU Package** e **GPU**) diretamente dentro do dashboard gráfico, com coleta assíncrona em thread dedicada para manter baixa latência sem interromper as medições.
 
 ## Permissões
 
