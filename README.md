@@ -1,5 +1,7 @@
 # power_consume.sh
 
+[![Tests](https://github.com/druzo/PowerConsume/actions/workflows/tests.yml/badge.svg)](https://github.com/druzo/PowerConsume/actions/workflows/tests.yml)
+
 Script shell modular para Linux que monitora, mede e estima o consumo energético detalhado de hardware por componente ao longo de um período definido em minutos.
 
 ## Recursos
