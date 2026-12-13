@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+import csv
+import glob
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SCRIPT_PATH = os.path.join(REPO_ROOT, "power_consume.sh")
+
+
+def extract_embedded_block(start_marker, end_marker):
+    with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
+        content = f.read()
+    pattern = re.escape(start_marker) + r"\n(.*?)\n" + re.escape(end_marker)
+    m = re.search(pattern, content, re.DOTALL)
+    if not m:
+        raise RuntimeError(f"Bloco {start_marker}..{end_marker} não encontrado em power_consume.sh")
+    return m.group(1)
+
+
+class TestPowerConsumeCLI(unittest.TestCase):
+    def test_help_flag(self):
+        res = subprocess.run([SCRIPT_PATH, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("--graph", res.stdout)
+        self.assertIn("--interval", res.stdout)
+        self.assertIn("--output-dir", res.stdout)
+
+    def test_missing_minutes_fails(self):
+        res = subprocess.run([SCRIPT_PATH], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_invalid_minutes_fails(self):
+        for bad in ("0", "-5", "abc"):
+            res = subprocess.run([SCRIPT_PATH, bad], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertNotEqual(res.returncode, 0, f"Deveria falhar para minutos='{bad}'")
+
+    def test_invalid_interval_fails(self):
+        res = subprocess.run([SCRIPT_PATH, "1", "-i", "0.05"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(res.returncode, 0)
+
+
+class TestCHelperAndCalculations(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="pc_unit_")
+        py_code = extract_embedded_block("cat > \"$py_script\" <<'PYEOF'", "PYEOF")
+        py_path = os.path.join(self.tmp_dir, "power_engine.py")
+        with open(py_path, "w", encoding="utf-8") as f:
+            f.write(py_code)
+        spec = importlib.util.spec_from_file_location("power_engine", py_path)
+        self.engine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.engine)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_c_helper_compiles_and_outputs_valid_json(self):
+        if shutil.which("gcc") is None:
+            self.skipTest("gcc não disponível no ambiente")
+        c_code = extract_embedded_block("cat > \"$c_src\" <<'CEOF'", "CEOF")
+        c_src = os.path.join(self.tmp_dir, "sys_sampler.c")
+        c_bin = os.path.join(self.tmp_dir, "sys_sampler")
+        with open(c_src, "w", encoding="utf-8") as f:
+            f.write(c_code)
+        comp = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", c_src, "-o", c_bin],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(comp.returncode, 0, f"Erro de compilação C: {comp.stderr}")
+
+        run = subprocess.run([c_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(run.returncode, 0)
+        data = json.loads(run.stdout)
+        for key in ("ts", "rapl", "cpu_stat", "cpufreq", "hwmon"):
+            self.assertIn(key, data)
+        self.assertIsInstance(data["ts"], float)
+        self.assertIsInstance(data["rapl"], list)
+        self.assertIsInstance(data["hwmon"], list)
+
+    def test_python_fallback_sampler_schema(self):
+        sample = self.engine.py_sample_sys()
+        for key in ("ts", "rapl", "cpu_stat", "cpufreq", "hwmon"):
+            self.assertIn(key, sample)
+        self.assertGreater(sample["ts"], 0.0)
+
+    def test_line_chart_rendering(self):
+        series = [(1.0, 100.0), (2.0, 150.0), (3.0, 120.0), (4.0, 200.0), (5.0, 140.0)]
+        chart = self.engine.render_line_chart(series, width=30, height=10)
+        self.assertIn("Gráfico de Potência Total (W) x Tempo", chart)
+        self.assertIn("Mín: 100.00 W", chart)
+        self.assertIn("Pico: 200.00 W", chart)
+        self.assertIn("●", chart)
+
+    def test_rapl_wraparound_math(self):
+        # Simula wraparound de contador RAPL: max_uj = 1_000_000, prev = 900_000, cur = 100_000 em dt = 1.0s
+        # Delta esperado = 200_000 uJ = 0.2 J => 0.2 W
+        max_uj = 1_000_000
+        prev_e = 900_000
+        cur_e = 100_000
+        dt = 1.0
+        de = cur_e - prev_e
+        if de < 0:
+            de += max_uj
+        watts = (de / 1e6) / dt
+        self.assertAlmostEqual(watts, 0.2, places=6)
+
+
+class TestEndToEndReports(unittest.TestCase):
+    def setUp(self):
+        self.out_dir = tempfile.mkdtemp(prefix="pc_e2e_")
+
+    def tearDown(self):
+        shutil.rmtree(self.out_dir, ignore_errors=True)
+
+    def test_short_run_generates_consistent_reports_and_graph(self):
+        # Execução de 0.05 min (3 segundos) com intervalo de 0.5s (~6 amostras)
+        res = subprocess.run(
+            [SCRIPT_PATH, "0.05", "-i", "0.5", "-g", "-q", "-o", self.out_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"Falha na execução E2E: {res.stderr}\n{res.stdout}")
+
+        csv_files = glob.glob(os.path.join(self.out_dir, "power_report_*.csv"))
+        json_files = glob.glob(os.path.join(self.out_dir, "power_report_*.json"))
+        txt_files = glob.glob(os.path.join(self.out_dir, "power_report_*.txt"))
+        self.assertEqual(len(csv_files), 1)
+        self.assertEqual(len(json_files), 1)
+        self.assertEqual(len(txt_files), 1)
+
+        # Valida JSON
+        with open(json_files[0], "r", encoding="utf-8") as f:
+            jdata = json.load(f)
+
+        self.assertIn("metadata", jdata)
+        self.assertIn("summary", jdata)
+        self.assertIn("components", jdata)
+        self.assertGreaterEqual(jdata["metadata"]["samples"], 3)
+
+        summary = jdata["summary"]
+        self.assertGreater(summary["total_avg_w"], 0.0)
+        self.assertGreaterEqual(summary["total_peak_w"], summary["total_avg_w"])
+        self.assertAlmostEqual(summary["total_energy_wh"], summary["total_energy_j"] / 3600.0, places=4)
+        self.assertGreaterEqual(summary["real_telemetry_pct"], 0.0)
+        self.assertLessEqual(summary["real_telemetry_pct"], 100.0)
+
+        # Soma dos percentuais principais (excluindo CPU Cores, CPU Uncore e Bateria) deve fechar ~100%
+        excluded = {"CPU Cores", "CPU Uncore"}
+        main_pct_sum = sum(
+            c["pct_total"] for c in jdata["components"]
+            if c["component"] not in excluded and not c["component"].startswith("Bateria")
+        )
+        self.assertAlmostEqual(main_pct_sum, 100.0, delta=0.5)
+
+        # Valida CSV
+        with open(csv_files[0], "r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertGreater(len(rows), 2)
+        total_row = next((r for r in rows if r["Componente"] == "TOTAL"), None)
+        self.assertIsNotNone(total_row)
+        self.assertAlmostEqual(float(total_row["Media_W"]), summary["total_avg_w"], delta=0.05)
+
+        # Valida TXT (tabela, resumo e gráfico)
+        with open(txt_files[0], "r", encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("| Componente", txt)
+        self.assertIn("| TOTAL", txt)
+        self.assertIn("=== Resumo Energético Final ===", txt)
+        self.assertIn("=== Gráfico de Potência Total (W) x Tempo ===", txt)
+
+
+if __name__ == "__main__":
+    unittest.main()
